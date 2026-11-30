@@ -34,6 +34,13 @@
 #include <shellapi.h>
 #endif
 
+#if REX_PLATFORM_IOS
+// UIKit needs UIApplicationMain running before SDL can bring up video; SDL_RunApp
+// starts it and calls back into RunWindowedApp from the app delegate.
+#define SDL_MAIN_HANDLED
+#include <SDL3/SDL_main.h>
+#endif
+
 namespace {
 
 int RunWindowedApp(int argc, char** argv) {
@@ -127,7 +134,11 @@ int WINAPI wWinMain(HINSTANCE hinstance, HINSTANCE hinstance_prev, LPWSTR comman
 #else
 
 int main(int argc, char* argv[]) {
+#if REX_PLATFORM_IOS
+  return SDL_RunApp(argc, argv, RunWindowedApp, nullptr);
+#else
   return RunWindowedApp(argc, argv);
+#endif
 }
 
 #endif
