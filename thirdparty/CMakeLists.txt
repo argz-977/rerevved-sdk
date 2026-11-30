@@ -715,3 +715,7 @@ set_target_properties(rex_lua PROPERTIES POSITION_INDEPENDENT_CODE ON
     CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 target_include_directories(rex_lua PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/lua/src>)
 target_compile_options(rex_lua PRIVATE -w)
+if(REX_IOS)
+    # iOS has no system(); Lua's os.execute then reports failure.
+    target_compile_definitions(rex_lua PRIVATE LUA_USE_IOS)
+endif()

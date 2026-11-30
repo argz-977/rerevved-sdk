@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <optional>
@@ -977,9 +978,73 @@ void SDLCALL FileDialogCallback(void* userdata, const char* const* files, int /*
   state->done.store(true, std::memory_order_release);
 }
 
+/// App-provided picker; replaces the SDL dialogs when pick_path is set.
+DocumentPicker& RegisteredPicker() {
+  static DocumentPicker picker;
+  return picker;
+}
+
+bool RunPicker(DocumentPicker::Kind kind, std::string& out_path) {
+  const DocumentPicker& picker = RegisteredPicker();
+  std::vector<char> buffer(4096, '\0');
+  if (!picker.pick_path(kind, buffer.data(), buffer.size())) {
+    REXLOG_INFO("Document picker cancelled or failed");
+    return false;
+  }
+  buffer.back() = '\0';
+  out_path = buffer.data();
+  return !out_path.empty();
+}
+
+/// Where extracted data, the update folder and the config live. Beside the
+/// executable on desktop; the app bundle is read-only on iOS, so Documents.
+std::filesystem::path DataFolder() {
+#if REX_PLATFORM_IOS
+  const char* home = std::getenv("HOME");
+  return std::filesystem::path(home ? home : ".") / "Documents";
+#else
+  return rex::filesystem::GetExecutableFolder();
+#endif
+}
+
+/// Screen-on and progress panel around a long extraction, when the app gives them.
+class ExtractionUi {
+ public:
+  explicit ExtractionUi(const char* title) {
+    const DocumentPicker& picker = RegisteredPicker();
+    if (picker.keep_awake) {
+      picker.keep_awake(1);
+    }
+    if (picker.progress_begin) {
+      picker.progress_begin(title);
+    }
+    if (picker.progress_update) {
+      picker.progress_update(-1.0, "");
+    }
+  }
+  ~ExtractionUi() {
+    const DocumentPicker& picker = RegisteredPicker();
+    if (picker.progress_end) {
+      picker.progress_end();
+    }
+    if (picker.keep_awake) {
+      picker.keep_awake(0);
+    }
+  }
+  ExtractionUi(const ExtractionUi&) = delete;
+  ExtractionUi& operator=(const ExtractionUi&) = delete;
+};
+
 /// Call SDL_ShowOpenFileDialog and pump events until the dialog closes.
 /// Handles both synchronous (Windows COM) and async (Linux portal) backends.
 bool RunFileDialog(std::string& out_path, std::span<const SDL_DialogFileFilter> filters) {
+  if (RegisteredPicker().pick_path) {
+    return RunPicker(DocumentPicker::kFile, out_path);
+  }
+#if REX_PLATFORM_IOS
+  REXLOG_ERROR("No document picker registered; call GameDataSelector::SetDocumentPicker");
+  return false;
+#endif
   FileDialogState state;
   SDL_ShowOpenFileDialog(FileDialogCallback, &state, nullptr, filters.data(),
                          static_cast<int>(filters.size()), nullptr, false);
@@ -1006,6 +1071,13 @@ bool RunFileDialog(std::string& out_path, std::span<const SDL_DialogFileFilter> 
 
 /// Same as RunFileDialog, but picks a directory instead of a file.
 bool RunFolderDialog(std::string& out_path) {
+  if (RegisteredPicker().pick_path) {
+    return RunPicker(DocumentPicker::kFolder, out_path);
+  }
+#if REX_PLATFORM_IOS
+  REXLOG_ERROR("No document picker registered; call GameDataSelector::SetDocumentPicker");
+  return false;
+#endif
   FileDialogState state;
   SDL_ShowOpenFolderDialog(FileDialogCallback, &state, nullptr, nullptr, false);
 
@@ -1085,7 +1157,7 @@ std::filesystem::path ResolveConfigPath(const GameDataSelectorSettings& settings
     REXLOG_WARN("No config_path given and the executable path is unknown; not persisting");
     return {};
   }
-  return rex::filesystem::GetExecutableFolder() / (exe_path.stem().string() + ".toml");
+  return DataFolder() / (exe_path.stem().string() + ".toml");
 }
 
 /// Write game_data_root (and update_data_root, if one is in use) back to the
@@ -1132,7 +1204,7 @@ static std::filesystem::path ResolveUpdateDir() {
   if (!udr.empty()) {
     return std::filesystem::path(udr);
   }
-  return rex::filesystem::GetExecutableFolder() / "update";
+  return DataFolder() / "update";
 }
 
 static bool ProcessTitleUpdate(const std::filesystem::path& dir,
@@ -1396,10 +1468,14 @@ bool EnsureGameDataImpl(const GameDataSelectorSettings& settings) {
     selected_path = selected_path.parent_path();
   }
 
+#if REX_PLATFORM_IOS
+  std::filesystem::path out_dir = DataFolder() / "game";
+#else
   const char* base_path = SDL_GetBasePath();
   std::filesystem::path exe_dir(base_path ? base_path : ".");
   SDL_free(const_cast<char*>(base_path));
   std::filesystem::path out_dir = exe_dir / "game";
+#endif
 
   if (std::filesystem::is_directory(selected_path)) {
     dir = selected_path;
@@ -1433,6 +1509,8 @@ bool EnsureGameDataImpl(const GameDataSelectorSettings& settings) {
     REXLOG_INFO("Extracting {} to {}...", selected_path.string(), out_dir.string());
 
     uint32_t file_count = 0;
+    // Extraction streams the image through FileReader in 64 KiB reads.
+    ExtractionUi extraction_ui(is_iso ? "Extracting the game disc" : "Extracting the game package");
     if (is_iso) {
       file_count = ExtractIsoTo(selected_path, out_dir);
     } else {
@@ -1491,6 +1569,10 @@ bool GameDataSelector::EnsureGameData(const GameDataSelectorSettings& settings) 
     ShowErrorBox("Setup Failed", "Something went wrong while preparing the game files.");
     return false;
   }
+}
+
+void GameDataSelector::SetDocumentPicker(const DocumentPicker& picker) {
+  RegisteredPicker() = picker;
 }
 
 }  // namespace rex::system
