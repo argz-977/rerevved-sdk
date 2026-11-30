@@ -21,7 +21,8 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: 1
       HOMEBREW_NO_INSTALL_CLEANUP: 1
       # C code built by third-party CMake otherwise targets the SDK's own iOS version.
-      IPHONEOS_DEPLOYMENT_TARGET: "16.3"
+      # 17.0 is the floor: iOS 16 lacks std::pmr and, on 16.3.x, floating-point std::to_chars.
+      IPHONEOS_DEPLOYMENT_TARGET: "17.0"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -75,13 +76,12 @@ jobs:
           ls -R "$install/lib" | head -n 80
           dylibs=$(find "$install/lib" -maxdepth 1 -name '*.dylib')
           test -n "$dylibs"
+          echo "::notice::lib: $(ls "$install/lib" | tr '\n' ' ') cmake: $(ls "$install/lib/cmake" | tr '\n' ' ')"
           file $dylibs
-          for d in $dylibs; do otool -l "$d" | grep -A4 LC_BUILD_VERSION; done
-          # iOS 16.3 lacks std::pmr and floating-point std::to_chars.
-          if nm -u $dylibs | grep -E '__ZNSt3__1(3pmr|8to_chars)'; then
-            echo "::error::the runtime imports libc++ symbols that iOS 16.3 lacks"
-            exit 1
-          fi
+          for d in $dylibs; do
+            otool -l "$d" | grep -A4 LC_BUILD_VERSION | grep -q "minos 17.0" \
+              || { echo "::error::$d does not target iOS 17.0"; exit 1; }
+          done
 
       - uses: actions/upload-artifact@v7
         with:
