@@ -1,0 +1,39 @@
+name: iOS memory probe
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "ios/**"
+    paths:
+      - "tools/ios-memprobe/**"
+      - ".github/workflows/ios-memprobe.yaml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build the unsigned probe .ipa
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build
+        run: |
+          sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          app="$RUNNER_TEMP/ipa/Payload/MemProbe.app"
+          mkdir -p "$app"
+          xcrun --sdk iphoneos clang -arch arm64 -isysroot "$sdk" -miphoneos-version-min=16.3 \
+            -fobjc-arc -O2 -Wall -Wextra -Werror=unguarded-availability-new \
+            tools/ios-memprobe/main.m -framework UIKit -framework Foundation -o "$app/MemProbe"
+          cp tools/ios-memprobe/Info.plist "$app/Info.plist"
+          plutil -lint "$app/Info.plist"
+          file "$app/MemProbe"
+          otool -hv "$app/MemProbe" | grep -q PIE
+          (cd "$RUNNER_TEMP/ipa" && zip -qry "$GITHUB_WORKSPACE/MemProbe.ipa" Payload)
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: MemProbe-ios-arm64
+          path: MemProbe.ipa
