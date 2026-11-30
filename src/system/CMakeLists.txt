@@ -140,3 +140,17 @@ if(REXGLUE_USE_VULKAN)
     )
     target_compile_definitions(rexruntime PUBLIC REX_HAS_VULKAN=1)
 endif()
+
+# iOS: no loader and no runtime-loaded ICD. The runtime links MoltenVK statically
+# and takes vkGetInstanceProcAddr from it (see ui/vulkan/vulkan_instance.cpp).
+if(REX_IOS AND REXGLUE_USE_VULKAN)
+    target_link_libraries(rexruntime PRIVATE
+        "${REXGLUE_IOS_MOLTENVK_LIBRARY}"
+        "-framework Metal"
+        "-framework IOSurface"
+        "-framework QuartzCore"
+        "-framework CoreGraphics"
+        "-framework UIKit"
+        "-framework Foundation"
+    )
+endif()

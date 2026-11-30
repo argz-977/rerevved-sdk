@@ -49,7 +49,7 @@ if(REXGLUE_USE_VULKAN)
         vulkan-headers vulkan-memory-allocator
         spirv-headers spirv-tools glslang
     )
-    if(APPLE)
+    if(APPLE AND NOT REX_IOS)
         list(APPEND REQUIRED_SUBMODULES vulkan-loader moltenvk)
     endif()
 endif()
@@ -203,7 +203,7 @@ if(REXGLUE_USE_VULKAN)
     set(VMA_ENABLE_INSTALL ON CACHE BOOL "" FORCE)
     add_subdirectory(vulkan-memory-allocator)
 
-    if(APPLE)
+    if(APPLE AND NOT REX_IOS)
         # Build the loader and MoltenVK revisions shipped by the pinned SDK.
         # They remain runtime-loaded; no Vulkan implementation is linked into
         # rexglue itself.

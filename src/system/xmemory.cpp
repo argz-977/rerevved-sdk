@@ -383,8 +383,17 @@ int Memory::MapViewsMac() {
                                            map_info[n].virtual_address_start + 1);
     size_t file_offset = static_cast<size_t>(map_info[n].target_address & granularity_mask);
     void* target_address = mapping_base + map_info[n].virtual_address_start;
+#if REX_PLATFORM_IOS
+    // mapping_ is a Mach memory entry on iOS (shm_open is denied there).
+    void* result = rex::memory::MapFileView(mapping_, target_address, view_size,
+                                            rex::memory::PageAccess::kReadWrite, file_offset);
+    if (!result) {
+      result = MAP_FAILED;
+    }
+#else
     void* result = mmap(target_address, view_size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED,
                         mapping_, file_offset);
+#endif
     if (result == MAP_FAILED || result != target_address) {
       int err = errno;
       REXSYS_ERROR(

@@ -21,7 +21,10 @@
 
 #if REX_PLATFORM_MAC
 #include <mach/mach.h>
+#if !REX_PLATFORM_IOS
+// The iOS SDK rejects <mach/mach_vm.h>; iOS uses the vm_* calls, 64-bit on arm64.
 #include <mach/mach_vm.h>
+#endif
 #include <mach/vm_region.h>
 #endif  // REX_PLATFORM_MAC
 
@@ -63,6 +66,7 @@ namespace memory {
 // Convert a filesystem path to a valid shm_open name (must start with /, no other slashes).
 // macOS enforces a 31-character total limit, so long names are folded from the full path rather
 // than only the filename. This keeps equal filenames in different directories distinct.
+#if !REX_PLATFORM_IOS
 static std::string MakeShmName(const std::filesystem::path& path) {
   std::string name = path.string();
   for (char& c : name) {
@@ -83,6 +87,7 @@ static std::string MakeShmName(const std::filesystem::path& path) {
 #endif
   return name;
 }
+#endif  // !REX_PLATFORM_IOS
 
 #if REX_PLATFORM_ANDROID
 // May be null if no dynamically loaded functions are required.
@@ -374,24 +379,37 @@ bool Protect(void* base_address, size_t length, PageAccess access, PageAccess* o
 
 bool QueryProtect(void* base_address, size_t& length, PageAccess& access_out) {
 #if REX_PLATFORM_MAC
+#if REX_PLATFORM_IOS
+  using region_address_t = vm_address_t;
+  vm_address_t address = reinterpret_cast<vm_address_t>(base_address);
+  vm_size_t region_size = 0;
+#else
+  using region_address_t = mach_vm_address_t;
   mach_vm_address_t address = reinterpret_cast<mach_vm_address_t>(base_address);
   mach_vm_size_t region_size = 0;
+#endif
   vm_region_basic_info_data_64_t info;
   mach_msg_type_number_t info_count = VM_REGION_BASIC_INFO_COUNT_64;
   mach_port_t object_name;
 
+#if REX_PLATFORM_IOS
+  kern_return_t kr =
+      vm_region_64(mach_task_self(), &address, &region_size, VM_REGION_BASIC_INFO_64,
+                   reinterpret_cast<vm_region_info_t>(&info), &info_count, &object_name);
+#else
   kern_return_t kr =
       mach_vm_region(mach_task_self(), &address, &region_size, VM_REGION_BASIC_INFO_64,
                      reinterpret_cast<vm_region_info_t>(&info), &info_count, &object_name);
+#endif
   if (kr != KERN_SUCCESS) {
     return false;
   }
-  if (address > reinterpret_cast<mach_vm_address_t>(base_address)) {
+  if (address > reinterpret_cast<region_address_t>(base_address)) {
     return false;
   }
 
   length = static_cast<size_t>((address + region_size) -
-                               reinterpret_cast<mach_vm_address_t>(base_address));
+                               reinterpret_cast<region_address_t>(base_address));
 
   if ((info.protection & (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE)) ==
       (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE)) {
@@ -428,6 +446,72 @@ bool QueryProtect(void* base_address, size_t& length, PageAccess& access_out) {
 #endif
 }
 
+#if REX_PLATFORM_IOS
+// The iOS sandbox denies shm_open. A named Mach memory entry is the shared backing
+// instead: the handle holds its send right, and views are vm_map'ed from it. The
+// entry has no name in any global namespace, so it cannot collide with another.
+static vm_prot_t ToMachProtect(PageAccess access) {
+  switch (access) {
+    case PageAccess::kReadOnly:
+      return VM_PROT_READ;
+    case PageAccess::kReadWrite:
+      return VM_PROT_READ | VM_PROT_WRITE;
+    default:
+      return VM_PROT_NONE;
+  }
+}
+
+FileMappingHandle CreateFileMappingHandle(const std::filesystem::path& path, size_t length,
+                                          PageAccess access, bool commit) {
+  (void)path;
+  (void)commit;
+  if (access != PageAccess::kReadOnly && access != PageAccess::kReadWrite) {
+    return kFileMappingHandleInvalid;
+  }
+  memory_object_size_t entry_size = length;
+  mach_port_t entry = MACH_PORT_NULL;
+  kern_return_t kr = mach_make_memory_entry_64(mach_task_self(), &entry_size, 0,
+                                               MAP_MEM_NAMED_CREATE | VM_PROT_READ | VM_PROT_WRITE,
+                                               &entry, MACH_PORT_NULL);
+  if (kr != KERN_SUCCESS || entry_size < length) {
+    if (entry != MACH_PORT_NULL) {
+      mach_port_deallocate(mach_task_self(), entry);
+    }
+    REXSYS_ERROR("mach_make_memory_entry_64(0x{:X}) failed: {}", length, mach_error_string(kr));
+    return kFileMappingHandleInvalid;
+  }
+  return static_cast<FileMappingHandle>(entry);
+}
+
+void CloseFileMappingHandle(FileMappingHandle handle, const std::filesystem::path& path) {
+  (void)path;
+  mach_port_deallocate(mach_task_self(), static_cast<mach_port_t>(handle));
+}
+
+void* MapFileView(FileMappingHandle handle, void* base_address, size_t length, PageAccess access,
+                  size_t file_offset) {
+  const size_t page = page_size();
+  if (file_offset % page != 0) {
+    return nullptr;
+  }
+  vm_address_t address = reinterpret_cast<vm_address_t>(base_address);
+  // Fixed views replace the caller's reservation, as MAP_FIXED does for files.
+  const int flags = base_address ? (VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE) : VM_FLAGS_ANYWHERE;
+  const vm_prot_t prot = ToMachProtect(access);
+  kern_return_t kr =
+      vm_map(mach_task_self(), &address, static_cast<vm_size_t>(length), 0, flags,
+             static_cast<mem_entry_name_port_t>(handle), static_cast<vm_offset_t>(file_offset),
+             FALSE, prot, prot, VM_INHERIT_NONE);
+  if (kr != KERN_SUCCESS) {
+    return nullptr;
+  }
+  if (base_address && reinterpret_cast<void*>(address) != base_address) {
+    vm_deallocate(mach_task_self(), address, static_cast<vm_size_t>(length));
+    return nullptr;
+  }
+  return reinterpret_cast<void*>(address);
+}
+#else
 FileMappingHandle CreateFileMappingHandle(const std::filesystem::path& path, size_t length,
                                           PageAccess access, bool commit) {
 #if REX_PLATFORM_ANDROID
@@ -527,6 +611,8 @@ void* MapFileView(FileMappingHandle handle, void* base_address, size_t length, P
 
   return result;
 }
+
+#endif  // REX_PLATFORM_IOS
 
 bool UnmapFileView(FileMappingHandle handle, void* base_address, size_t length) {
   return munmap(base_address, length) == 0;

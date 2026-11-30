@@ -24,7 +24,7 @@ set(REXGLUE_USE_VULKAN @REXGLUE_USE_VULKAN@)
 if(REXGLUE_USE_VULKAN)
     find_dependency(VulkanHeaders CONFIG)
     find_dependency(VulkanMemoryAllocator CONFIG)
-    if(APPLE)
+    if(APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
         if(NOT TARGET rex::vulkan-loader)
             add_library(rex::vulkan-loader SHARED IMPORTED)
             set_target_properties(rex::vulkan-loader PROPERTIES

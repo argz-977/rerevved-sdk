@@ -27,7 +27,7 @@ namespace vulkan {
 bool SpirvToolsContext::Initialize(unsigned int spirv_version) {
   std::filesystem::path library_path;
 
-#if REX_PLATFORM_MAC
+#if REX_PLATFORM_MAC && !REX_PLATFORM_IOS
   const MacOSVulkanRuntimePaths macos_runtime_paths = DetectMacOSVulkanRuntimePaths();
   ConfigureMacOSVulkanEnvironment(macos_runtime_paths);
   library_path = macos_runtime_paths.spirv_tools_library;

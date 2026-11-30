@@ -1,0 +1,89 @@
+name: iOS SDK build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "ios/**"
+    paths-ignore:
+      - "tools/ios-memprobe/**"
+      - ".github/workflows/ios-memprobe.yaml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and install for iOS arm64
+    # Cross-compiles; the macOS arm64 pool is often out of capacity.
+    runs-on: macos-15-intel
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      # C code built by third-party CMake otherwise targets the SDK's own iOS version.
+      IPHONEOS_DEPLOYMENT_TARGET: "16.3"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Install the toolchain
+        run: |
+          brew install ninja
+          xcodebuild -version
+          cmake --version
+
+      # The runtime links MoltenVK statically; Homebrew's molten-vk is macOS only.
+      - name: Fetch MoltenVK for iOS
+        run: |
+          curl -fsSL --retry 3 https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-ios.tar \
+            | tar x -C "$RUNNER_TEMP"
+          lib=$(find "$RUNNER_TEMP/MoltenVK" -path '*/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a' | head -n1)
+          test -n "$lib"
+          echo "MOLTENVK_LIBRARY=$lib" >> "$GITHUB_ENV"
+
+      - name: Configure
+        run: |
+          cmake --preset ios-arm64 \
+            -DREXGLUE_IOS_MOLTENVK_LIBRARY="$MOLTENVK_LIBRARY" \
+            -DCMAKE_CXX_FLAGS="-march=armv8-a -Werror=unguarded-availability-new"
+
+      - name: Build and install
+        run: |
+          set -o pipefail
+          cmake --build out/build/ios-arm64 --config Release --target install -- -k 0 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      # Actions logs are long; surface the compiler errors as annotations.
+      - name: Report build errors
+        if: failure()
+        run: |
+          # At most 10 error annotations per step: pack six lines into each.
+          grep -E "error:|FAILED:|undefined symbol|ld: |CMake Error" "$RUNNER_TEMP/build.log" \
+            | awk '!seen[$0]++' | head -n 60 > "$RUNNER_TEMP/errors.txt" || true
+          split -l 6 "$RUNNER_TEMP/errors.txt" "$RUNNER_TEMP/err."
+          for chunk in "$RUNNER_TEMP"/err.*; do
+            [ -f "$chunk" ] || continue
+            msg=$(sed -e 's/%/%25/g' "$chunk" | awk 'BEGIN{ORS="%0A"} {print}')
+            echo "::error::$msg"
+          done
+          tail -n 80 "$RUNNER_TEMP/build.log"
+
+      - name: Check the install
+        run: |
+          install=out/install/ios-arm64
+          ls -R "$install/lib" | head -n 80
+          dylibs=$(find "$install/lib" -maxdepth 1 -name '*.dylib')
+          test -n "$dylibs"
+          file $dylibs
+          for d in $dylibs; do otool -l "$d" | grep -A4 LC_BUILD_VERSION; done
+          # iOS 16.3 lacks std::pmr and floating-point std::to_chars.
+          if nm -u $dylibs | grep -E '__ZNSt3__1(3pmr|8to_chars)'; then
+            echo "::error::the runtime imports libc++ symbols that iOS 16.3 lacks"
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rexglue-sdk-ios-arm64
+          path: out/install/ios-arm64
